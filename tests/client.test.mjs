@@ -53,6 +53,54 @@ test('proxy establishes an HTTPS CONNECT tunnel and surfaces proxy rejection',as
     assert.equal(tunnel,'example.invalid:443');
   } finally {await proxy.close();}
 });
+test('native proxy falls back only when the loopback proxy refuses the connection', async t => {
+  if (!process.allowedNodeEnvironmentFlags.has('--use-env-proxy')) {
+    return t.skip('Node does not support native environment proxies');
+  }
+  const requests = [];
+  const service = await server(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    requests.push({url: req.url, method: req.method, authorization: req.headers.authorization, body});
+    res.end('{}');
+  });
+  const proxy = await server((_req, res) => {
+    res.writeHead(407);
+    res.end();
+  });
+  t.after(() => service.close());
+  const invoke = proxyUrl => run('--input-type=module', ['-e', `
+    import {pathToFileURL} from 'node:url';
+    const {requestFetch} = await import(pathToFileURL(process.argv[2]).href);
+    const response = await requestFetch({}, process.argv[3], {
+      method: 'POST',
+      headers: {Authorization: 'Bearer test-token'},
+      body: '{}',
+      signal: AbortSignal.timeout(2000)
+    }).catch(error => {
+      if (!error.cause?.message.includes('407')) throw error;
+      return {status: 407};
+    });
+    console.log(response.status);
+  `, 'proxy-test', runtime, service.url + '/check?test=1'], '', {
+    NODE_USE_ENV_PROXY: '1', http_proxy: proxyUrl, HTTP_PROXY: proxyUrl, no_proxy: '', NO_PROXY: ''
+  });
+
+  let rejected;
+  try {
+    rejected = await invoke(proxy.url);
+  } finally {
+    await proxy.close();
+  }
+  assert.equal(rejected.code, 0, rejected.stderr);
+  assert.equal(rejected.stdout.trim(), '407');
+  assert.deepEqual(requests, []);
+
+  const fallback = await invoke(proxy.url);
+  assert.equal(fallback.code, 0, fallback.stderr);
+  assert.equal(fallback.stdout.trim(), '200');
+  assert.deepEqual(requests, [{url: '/check?test=1', method: 'POST', authorization: 'Bearer test-token', body: '{}'}]);
+});
 test('Windows hook command is cmd /c safe and never embeds the user path',()=>{
   const guardDir='C:\\Users\\Some One\\.gemini\\config\\agy-family-quota';
   const plan=hookPlan('win32','C:\\Program Files\\nodejs\\node.exe',guardDir+'\\agy-quota.mjs',guardDir);

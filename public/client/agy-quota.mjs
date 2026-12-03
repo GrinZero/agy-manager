@@ -3,11 +3,11 @@
 import {readFile, mkdir, writeFile, readdir, unlink, open, chmod, rename, realpath} from 'node:fs/promises';
 import {homedir} from 'node:os';
 import {join} from 'node:path';
-import {fileURLToPath} from 'node:url';
+import {fileURLToPath, urlToHttpOptions} from 'node:url';
 import {createHash} from 'node:crypto';
 import {execFile} from 'node:child_process';
-import {request as httpRequest} from 'node:http';
-import {request as httpsRequest} from 'node:https';
+import {Agent as HttpAgent, request as httpRequest} from 'node:http';
+import {Agent as HttpsAgent, request as httpsRequest} from 'node:https';
 import {connect as netConnect, isIP} from 'node:net';
 import {connect as tlsConnect} from 'node:tls';
 
@@ -257,8 +257,37 @@ export async function proxyFetch(input, init = {}, proxyValue) {
     createConnection: () => tunnel
   }, options.body, init.signal);
 }
-export function requestFetch(config, url, init) {
-  return config.proxy && !isLocalHostname(new URL(url).hostname) ? proxyFetch(url, init, config.proxy) : fetch(url, init);
+function refusedLocalProxy(target, error) {
+  const proxyValue = target.protocol === 'https:'
+    ? process.env.https_proxy || process.env.HTTPS_PROXY
+    : process.env.http_proxy || process.env.HTTP_PROXY;
+  if (!proxyValue || error.cause?.code !== 'ECONNREFUSED') return false;
+  const proxy = URL.parse(proxyValue);
+  return proxy?.protocol === 'http:' && isLocalHostname(proxy.hostname)
+    && isLocalHostname(error.cause.address || '')
+    && error.cause.port === Number(proxy.port || 80);
+}
+export async function requestFetch(config, url, init = {}) {
+  const target = new URL(url);
+  if (config.proxy && !isLocalHostname(target.hostname)) return proxyFetch(url, init, config.proxy);
+  try {
+    return await fetch(url, init);
+  } catch (error) {
+    if (config.proxy || !refusedLocalProxy(target, error)) throw error;
+    // No connection was made to the local proxy. Retry the same origin once
+    // with an agent that does not inherit Node's environment proxy settings.
+    const agent = target.protocol === 'https:' ? new HttpsAgent() : new HttpAgent();
+    try {
+      return await nodeRequest({
+        ...urlToHttpOptions(target),
+        method: init.method,
+        headers: requestHeaders(init.headers, target.host),
+        agent
+      }, init.body, init.signal);
+    } finally {
+      agent.destroy();
+    }
+  }
 }
 export async function send(config, action, payload, timeout = REQUEST_TIMEOUT_MS, retries = 2, meta = null) {
   const url = `${validateUrl(config.url)}/${action}`, requestBody = JSON.stringify(payload);
