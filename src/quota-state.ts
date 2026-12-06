@@ -244,10 +244,12 @@ export function budgetView(rows: BudgetRow[], p: Policy, _pool: Pool, now: numbe
     const rolledOverInGrace = graceValid && hasOfficial && !official && b.snapshot_at! < b.reset_at!;
     const effectiveFraction = b.remaining_fraction === null ? null : rolledOverInGrace ? 1 : b.remaining_fraction;
     const officialPercent = effectiveFraction === null ? null : Math.round(effectiveFraction * 100_000) / 1000;
-    const remainingPercent = effectiveFraction === null ? 0 :
-      Math.round(Math.max(0, (effectiveFraction - b.since_snapshot * upperRate) * 100) * 1000) / 1000;
+    const rawAvailablePercent = effectiveFraction === null ? null : (effectiveFraction - b.since_snapshot * upperRate) * 100;
+    const remainingPercent = rawAvailablePercent === null ? 0 :
+      Math.round(Math.max(0, rawAvailablePercent) * 1000) / 1000;
     return [b.window_key, {
       officialPercent,
+      rawAvailablePercent,
       remainingPercent,
       remaining: remainingPercent,
       snapshot_at: b.snapshot_at,

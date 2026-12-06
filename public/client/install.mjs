@@ -129,9 +129,9 @@ async function install() {
     const probe=await probeHook(`${plan.command} check`,configDir);
     if(!probe.ok) throw Error(`Hook 自检失败，已写入脚本但未更新 hooks.json：${probe.reason}\n请确认 Node.js 可用，且 ${configDir} 可作为 Hook 工作目录。`);
     hooks['family-quota-guard']={enabled:true,
-      PreInvocation:[{type:'command',command:`${plan.command} check`,timeout:18}],
-      PostInvocation:[{type:'command',command:`${plan.command} commit`,timeout:18}],
-      Stop:[{type:'command',command:`${plan.command} release`,timeout:18}]};
+      PreInvocation:[{type:'command',command:`${plan.command} check`,timeout:60}],
+      PostInvocation:[{type:'command',command:`${plan.command} commit`,timeout:60}],
+      Stop:[{type:'command',command:`${plan.command} release`,timeout:60}]};
     settings.useG1Credits=false;
     await save(settingsPath,JSON.stringify(settings,null,2)+'\n');
     await save(hooksPath,JSON.stringify(hooks,null,2)+'\n');

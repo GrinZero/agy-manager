@@ -26,6 +26,7 @@ export function invocation(body: Record<string, unknown>): Invocation {
   };
 }
 function effortFactor(model: string) {
+  if (/(?:^|[-_\s(])xhigh(?:$|[-_\s)])/.test(model)) return 2;
   if (/(?:^|[-_\s(])low(?:$|[-_\s)])/.test(model)) return 0.6;
   if (/(?:^|[-_\s(])high(?:$|[-_\s)])/.test(model)) return 1.5;
   return 1;
@@ -42,8 +43,8 @@ export function resolveRule(model: string, p: Policy): {pool: Pool; weight: numb
     return {pool: 'third_party', weight: Math.max(0.05, roundPoints(base * factor))};
   }
   // Orchestrator has no provider prefix in the picker. Until an official cost
-  // ratio is available, use the same Gemini base prior as Hydrogen and Auto.
-  const orchestrator = /^orchestrator(?:[-_\s]+(?:low|medium|high)|\s*\((?:low|medium|high)\))?$/.test(m);
+  // ratio is available, use the same Gemini base prior as Hydrogen, Neon and Auto.
+  const orchestrator = /^orchestrator(?:[-_\s]+(?:low|medium|high|xhigh)|\s*\((?:low|medium|high|xhigh)\))?$/.test(m);
   if (m.includes('gemini') || orchestrator || m === 'auto' || m.startsWith('auto ') || m.startsWith('auto-')) {
     const base = m.includes('flash') ? p.flash_weight : m.includes('carbon') ? roundPoints(p.gemini_weight * 0.75) : m.includes('argon') ? roundPoints(p.gemini_weight * 1.15) : p.gemini_weight;
     return {pool: 'gemini', weight: Math.max(0.05, roundPoints(base * factor))};
@@ -140,6 +141,8 @@ function windowAvailSql(pool: Pool, window: 'fiveHour' | 'week', now: number, kE
   ), 100.0)`;
 }
 
+const ARCHIVED_INVOCATION_BASE = 4_000_000_000_000_000;
+
 export async function check(db: D1Database, member: Member, p: Policy, i: Invocation, now: number) {
   const {pool, weight: ruleWeight} = resolveRule(i.modelName, p);
   await ensureUsageTotals(db,pool,now);
@@ -154,11 +157,11 @@ export async function check(db: D1Database, member: Member, p: Policy, i: Invoca
   const reservation = db.prepare(`WITH
     rates AS (SELECT ${k5} AS k5, ${kw} AS kw, ${weekScale} AS weekScale),
     ctx AS (
-      SELECT MAX(?, COALESCE((
+      SELECT COALESCE(?, (
         SELECT COALESCE(input_tokens,0)+COALESCE(cache_read_tokens,0)+COALESCE(output_tokens,0)
         FROM usage_logs WHERE member_id=? AND conversation_id=? AND status='committed'
         ORDER BY id DESC LIMIT 1
-      ), 0)) AS tokens
+      ), 0) AS tokens
     ),
     req AS (SELECT ROUND(MAX(0.05, ? * MAX(1.0, (25000.0 + 0.15 * tokens) / 50000.0)), 3) AS u FROM ctx),
     mother_gate AS (
@@ -200,7 +203,7 @@ export async function check(db: D1Database, member: Member, p: Policy, i: Invoca
       weight=excluded.weight,pool_group=excluded.pool_group
     WHERE usage_logs.status='released' OR usage_logs.status='reserved' AND usage_logs.expires_at<=?`)
     .bind(
-      i.contextTokens ?? 0, member.member_id, i.conversationId,
+      i.contextTokens ?? null, member.member_id, i.conversationId,
       ruleWeight,
       now, pool, now,
       member.member_id, member.member_id,
@@ -215,7 +218,7 @@ export async function check(db: D1Database, member: Member, p: Policy, i: Invoca
     FROM usage_logs WHERE member_id=? AND conversation_id=? AND status='committed' ORDER BY id DESC LIMIT 1`)
     .bind(member.member_id, i.conversationId);
 
-  const [result, identity, budgets, motherRes, ctxRes] = await db.batch([
+  let [result, identity, budgets, motherRes, ctxRes] = await db.batch([
     reservation,
     existingStatement(db, member, i),
     budgetStatement(db, pool, now),
@@ -224,23 +227,39 @@ export async function check(db: D1Database, member: Member, p: Policy, i: Invoca
   ]);
 
   const quota = budgetView(budgets.results as unknown as BudgetRow[], p, pool, now);
-  const row = identity.results[0] as unknown as UsageRow | undefined;
+  let row = identity.results[0] as unknown as UsageRow | undefined;
   const motherRow = motherRes.results[0] as unknown as {status: string; checked_at: number | null;totals_ready:number;week_scale:number} | undefined;
   if(motherRow&&!motherRow.totals_ready)throw new HttpError(503,'额度账期正在切换，请稍后重试');
   const dbCtx = (ctxRes.results[0] as unknown as {tokens?: number} | undefined)?.tokens ?? 0;
+
+  if (result.meta.changes === 0 && row?.status === 'committed' && i.invocationNum < ARCHIVED_INVOCATION_BASE) {
+    // Editing/rewinding an earlier conversation message reuses the same step-based invocationNum.
+    // Archive-shift only invocation_num on the settled row: usage_totals_update ignores invocation_num,
+    // so historical settled usage and calibration checkpoints remain intact while admitting the new turn.
+    const [, retried, retriedIdentity] = await db.batch([
+      db.prepare(`UPDATE usage_logs SET invocation_num = ${ARCHIVED_INVOCATION_BASE} + id
+        WHERE id = ? AND status = 'committed' AND invocation_num < ${ARCHIVED_INVOCATION_BASE}`).bind(row.id),
+      reservation,
+      existingStatement(db, member, i)
+    ]);
+    result = retried;
+    row = retriedIdentity.results[0] as unknown as UsageRow | undefined;
+  }
 
   if (row && (row.status === 'committed' || row.status === 'reserved' && row.expires_at > now)) match(row, i);
   const admitted = result.meta.changes > 0 || row?.status === 'reserved' && row.expires_at > now;
   const effectiveUnits = row?.status === 'reserved' && row.expires_at > now
     ? roundPoints(row.weight)
-    : reserveUnits(ruleWeight, Math.max(i.contextTokens ?? 0, dbCtx));
+    : reserveUnits(ruleWeight, i.contextTokens ?? dbCtx);
   const reqPct = {
     fiveHour: roundPoints(effectiveUnits * quota.fiveHour.upperPercentPerUnit),
     week: roundPoints(effectiveUnits * quota.week.upperPercentPerUnit)
   };
   if(admitted&&i.invocationNum%10_000!==0)return {quota,injectSteps:[]};
-  ml.week=roundPoints(ml.week*(motherRow?.week_scale??1));
-  fl.week=roundPoints(fl.week*(motherRow?.week_scale??1));
+  const rawScale = motherRow?.week_scale ?? 1;
+  const rawMemberLimits = {...ml}, rawFamilyLimits = {...fl};
+  ml.week=roundPoints(ml.week*rawScale);
+  fl.week=roundPoints(fl.week*rawScale);
   // Only balance notifications and denied calls need the display totals.
   const [memberUsage,familyUsage]=await db.batch([
     usageStatement(db,pool,now,member.member_id),usageStatement(db,pool,now)
@@ -272,11 +291,24 @@ export async function check(db: D1Database, member: Member, p: Policy, i: Invoca
       };
     }
     const realExhausted =
-      quota.fiveHour.graceValid && quota.fiveHour.officialPercent !== null && quota.fiveHour.remainingPercent - p.buffer_percent < reqPct.fiveHour - 1e-6 ||
-      quota.week.graceValid && quota.week.officialPercent !== null && quota.week.remainingPercent - p.buffer_percent < reqPct.week - 1e-6;
+      quota.fiveHour.graceValid && quota.fiveHour.rawAvailablePercent !== null && quota.fiveHour.rawAvailablePercent - p.buffer_percent < effectiveUnits * quota.fiveHour.upperPercentPerUnit - 1e-6 ||
+      quota.week.graceValid && quota.week.rawAvailablePercent !== null && quota.week.rawAvailablePercent - p.buffer_percent < effectiveUnits * quota.week.upperPercentPerUnit - 1e-6;
     if (realExhausted) {
       const msg = `【官方配额触底】${pool} 池官方可用余量不足（官方扣除在途后 5h 剩 ${quota.fiveHour.remainingPercent}%，7d 剩 ${quota.week.remainingPercent}%，安全留白 ${p.buffer_percent}%；本轮需预留 5h ${reqPct.fiveHour}% / 7d ${reqPct.week}%）。请切换轻量模型、切换其他模型池或等待官方重置。`;
       return {quota, injectSteps: [{errorMessage: {userMessage: msg}}], terminationBehavior: 'terminate'};
+    }
+    const limitExceeded =
+      rawMemberLimits.fiveHour <= 0 || rawMemberLimits.week <= 0 || rawFamilyLimits.fiveHour <= 0 || rawFamilyLimits.week <= 0 || rawScale <= 0 ||
+      mu.fiveHour + reqPct.fiveHour > ml.fiveHour - 1e-3 ||
+      mu.week + reqPct.week > ml.week - 1e-3 ||
+      fu.fiveHour + reqPct.fiveHour > fl.fiveHour - 1e-3 ||
+      fu.week + reqPct.week > fl.week - 1e-3;
+    if (!limitExceeded) {
+      return {
+        quota,
+        injectSteps: [{errorMessage: {userMessage: '【调用状态冲突】当前会话步骤存在未释放或冲突的调用记录，本次调用已暂停。请稍后重试。'}}],
+        terminationBehavior: 'terminate'
+      };
     }
     const message = `【家庭配额上限】${member.name} 的 ${pool} 池：个人 5h ${roundPoints(mu.fiveHour)}%/${ml.fiveHour}%，7d ${roundPoints(mu.week)}%/${ml.week}%；家庭 5h ${roundPoints(fu.fiveHour)}%/${fl.fiveHour}%，7d ${roundPoints(fu.week)}%/${fl.week}%。本轮需预留 5h ${reqPct.fiveHour}% / 7d ${reqPct.week}%，超出可用配额，请切换轻量模型、等待重置或联系管理员调整比例。`;
     return {quota, injectSteps: [{errorMessage: {userMessage: message}}], terminationBehavior: 'terminate'};

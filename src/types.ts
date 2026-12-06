@@ -50,6 +50,7 @@ export interface Invocation {
   toolCalls?: number;
 }
 export interface UsageRow {
+  id: number;
   member_id: string;
   pool_group: Pool;
   model_name: string;

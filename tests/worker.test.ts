@@ -117,6 +117,7 @@ test('current picker models support display names, CLI ids and effort tiers with
     ['Gemini 4 Carbon','gemini-4-carbon','gemini',2.25],
     ['Gemini 4 Argon','gemini-4-argon','gemini',3.45],
     ['Gemini 4 Hydrogen','gemini-4-hydrogen','gemini',3],
+    ['Gemini 4 Neon','gemini-4-neon','gemini',3],
     ['Orchestrator','orchestrator','gemini',3],
     ['Gemini 3.8 Flash','gemini-3.8-flash','gemini',1],
     ['Claude Opus 5.5','claude-opus-5.5','third_party',8],
@@ -124,14 +125,14 @@ test('current picker models support display names, CLI ids and effort tiers with
     ['GPT-OSS 120B','gpt-oss-120b','third_party',3]
   ] as const;
   for(const [display,id,pool,base] of models){
-    for(const [effort,factor] of [['Low',0.6],['Medium',1],['High',1.5]] as const){
+    for(const [effort,factor] of [['Low',0.6],['Medium',1],['High',1.5],['XHigh',2]] as const){
       const expected={pool,weight:Math.round(base*factor*1000)/1000};
       for(const name of [`${display} ${effort}`,`${display} (${effort})`,`${id}-${effort.toLowerCase()}`])
         assert.deepEqual(resolveRule(name,p),expected,name);
     }
   }
   assert.deepEqual(resolveRule('  Orchestrator  ',p),{pool:'gemini',weight:3});
-  for(const name of ['gemini-4-hydrogen-medium','orchestrator','auto'])
+  for(const name of ['gemini-4-hydrogen-medium','gemini-4-neon-medium','orchestrator','auto'])
     assert.deepEqual(resolveRule(name,{...p,gemini_weight:5}),{pool:'gemini',weight:5});
   for(const name of ['unknown-model','orchestrator-unknown'])
     assert.throws(()=>resolveRule(name,p),{status:422});
@@ -667,4 +668,50 @@ test('Option B context-aware reservation, cold-cache smooth settlement, uncapped
   await request('/release',m.token,{conversationId:'fresh-light-conv',invocationNum:0});
   const afterRelease=await request('/check',m.token,{conversationId:'fresh-light-conv',invocationNum:0,modelName:'gemini-4-flash-low'});
   assert.notEqual(afterRelease.body.terminationBehavior,'terminate');
+});
+
+test('conversation rewind onto settled invocationNum admits same-model and Claude-to-Gemini switches without refunding history or sticky context',async()=>{
+  const m=await member({gemini_5h_limit:25,gemini_wk_limit:25,tp_5h_limit:25,tp_wk_limit:25});
+  const conv='db03bf73-rewind-conv',stepId=6080000;
+
+  // 1. Original turn before rewind settles Claude Opus 5.5 (High) with 661k context tokens:
+  const c1=await request('/check',m.token,{conversationId:conv,invocationNum:stepId,modelName:'Claude Opus 5.5 (High)'});
+  assert.notEqual(c1.body.terminationBehavior,'terminate');
+  await request('/commit',m.token,{
+    conversationId:conv,invocationNum:stepId,modelName:'Claude Opus 5.5 (High)',
+    inputTokens:2_000,cacheReadTokens:649_000,outputTokens:10_000,toolCalls:1
+  });
+  let view=(await request('/api/admin/overview')).body;
+  const settledTp=view.members[0].usage.third_party.fiveHour;
+  assert.ok(settledTp>0.2,`Expected settled third_party usage > 0.2%, got ${settledTp}`);
+
+  // 2. Rewind #1 (same model Claude Opus 5.5 High re-entering the same stepId) must be admitted, not falsely blocked as family cap:
+  const c2=await request('/check',m.token,{conversationId:conv,invocationNum:stepId,modelName:'Claude Opus 5.5 (High)'});
+  assert.equal(c2.status,200);
+  assert.notEqual(c2.body.terminationBehavior,'terminate','Rewound same-model call within 25% cap must not be blocked');
+  await request('/commit',m.token,{
+    conversationId:conv,invocationNum:stepId,modelName:'Claude Opus 5.5 (High)',
+    inputTokens:1_000,cacheReadTokens:650_000,outputTokens:2_000,toolCalls:0
+  });
+  view=(await request('/api/admin/overview')).body;
+  const cumulativeTp=view.members[0].usage.third_party.fiveHour;
+  assert.ok(cumulativeTp>settledTp,'Archiving prior settled invocation must never refund settled quota');
+
+  // 3. Rewind #2 + model switch to Gemini 4 Neon (XHigh) + compacted contextTokens (8,118) at the same stepId:
+  // Neon (XHigh) = 3 * 2.0 = 6 units -> 0.6% in 5h (not inflated by the prior 653k DB context -> 2.46x = 1.475%):
+  const c3=await request('/check',m.token,{
+    conversationId:conv,invocationNum:stepId,modelName:'Gemini 4 Neon (XHigh)',contextTokens:8_118
+  });
+  assert.equal(c3.status,200);
+  assert.notEqual(c3.body.terminationBehavior,'terminate','Rewound cross-pool switch to Gemini must be admitted');
+  view=(await request('/api/admin/overview')).body;
+  assert.equal(view.members[0].usage.third_party.fiveHour,cumulativeTp,'Third-party ledger must stay intact after Gemini switch');
+  assert.equal(view.members[0].usage.gemini.fiveHour,0.6,'Explicit post-compaction contextTokens must override stale 653k DB context');
+
+  await request('/commit',m.token,{
+    conversationId:conv,invocationNum:stepId,modelName:'Gemini 4 Neon (XHigh)',
+    inputTokens:27_000,cacheReadTokens:0,outputTokens:600,toolCalls:2
+  });
+  view=(await request('/api/admin/overview')).body;
+  assert.equal(view.events.filter((e:any)=>e.conversation_id===undefined&&e.status==='committed').length,3);
 });

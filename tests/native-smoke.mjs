@@ -14,7 +14,7 @@ await writeFile(join(config,'credentials.json'),JSON.stringify({url:'http://127.
 const runtime=resolve('public/client/agy-quota.mjs');
 const quote=s=>"'"+s.replaceAll("'","'\\''")+"'";
 const cmd=`${quote(process.execPath)} ${quote(runtime)}`;
-await writeFile(join(workspace,'.agents','hooks.json'),JSON.stringify({'family-quota-guard':{enabled:true,PreInvocation:[{type:'command',command:cmd+' check',timeout:18}],PostInvocation:[{type:'command',command:cmd+' commit',timeout:18}],Stop:[{type:'command',command:cmd+' release',timeout:18}]}}));
+await writeFile(join(workspace,'.agents','hooks.json'),JSON.stringify({'family-quota-guard':{enabled:true,PreInvocation:[{type:'command',command:cmd+' check',timeout:60}],PostInvocation:[{type:'command',command:cmd+' commit',timeout:60}],Stop:[{type:'command',command:cmd+' release',timeout:60}]}}));
 const result=await new Promise((resolve,reject)=>{
   const p=spawn('agy',['--print','请只回复 OK。','--model','gemini-3.8-flash-medium','--settings','{"useG1Credits":false}','--print-timeout','25s'],{cwd:workspace,env:{...process.env,AGY_QUOTA_CONFIG_DIR:config}});
   let output='';p.stdout.on('data',b=>output+=b);p.stderr.on('data',b=>output+=b);p.on('error',reject);p.on('exit',code=>resolve({code,output}));
