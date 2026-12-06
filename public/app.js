@@ -114,7 +114,7 @@ function poolCard(pool) {
   const card = node('article', `pool-card${gemini ? '' : ' tp'}${view.fresh ? '' : ' is-stale'}`);
   const top = node('div', 'pool-card-top'), title = node('div', 'pool-title');
   title.append(node('h2', '', gemini ? 'Gemini' : 'Claude / GPT'));
-  if (gemini) title.append(node('p', '', 'Carbon / Argon / Hydrogen / Flash / Orchestrator'));
+  if (gemini) title.append(node('p', '', 'Carbon / Argon / Hydrogen / Neon / Flash / Orchestrator'));
   top.append(title, node('span', `availability${view.reason ? ' warning' : ''}`, view.label)); card.append(top);
   const five = view.windows.fiveHour, week = view.windows.week;
   const value = node('div', 'quota-value'), amount = node('div', 'quota-number');
@@ -497,7 +497,7 @@ function installationPrompt(token = '【复制时会自动填入你的成员令�
 1. 检查当前系统和 Node.js。安装器支持 macOS / Linux / Windows，需要 Node.js 20+。按目标系统选择 shell：macOS / Linux 用终端（sh/bash/zsh），Windows 用 cmd 或 PowerShell；命令中的引号风格要与之匹配，Windows 请用双引号，不要照搬单引号写法。缺少依赖时按本机环境处理；如果当前工具无法执行命令，或系统不支持，请明确告诉我卡在哪里，不要声称已经安装。
 2. 新建独立临时目录（macOS / Linux 可用 mktemp -d 并设为 0700；Windows 可在 %TEMP% 下新建目录，chmod 相关权限在 Windows 忽略），下载 ${location.origin}/client/install.mjs 到该目录并检查脚本。将上面的成员令牌写入同一目录内的临时文件（类 Unix 设为 0600），通过 --token-file 传入，避免交互输入和把令牌放进命令行。
 3. 使用真实用户的主目录执行安装器，命令结构为：node <临时目录>/install.mjs --url <服务地址> --token-file <临时令牌文件>${proxy ? ` --proxy ${proxy}` : ''}。请用本机 shell 正确引用实际路径，不要原样执行尖括号占位符，也不要安装到临时 HOME。安装器会合并已有 Hooks、备份原配置，设置 CLI useG1Credits=false，并实际试跑一次 Hook 做自检；只有看到「Hook 自检通过」才算安装成功，自检失败要停下来并把报错原样告诉我。若已有门禁，以本次提供的地址和令牌更新；保留其他 Hooks 和用户设置，遇到无效 JSON 应停止并说明问题。
-4. 检查 ~/.gemini/config/hooks.json 中 family-quota-guard 已启用，PreInvocation、PostInvocation、Stop 分别连接 check、commit、release；检查 agy-quota.mjs 存在（Windows 还应有同目录的 run.cmd 启动器）、凭据权限为 0600（Windows 忽略）、CLI useG1Credits 为 false。门禁单次主请求时限必须为 10 秒，所有主请求尝试共用 16 秒网络预算，后续尝试按剩余时间缩短；临时网络错误、HTTP 408/429/5xx 最多重试 2 次（总共最多 3 次尝试），使用指数退避与随机抖动，并遵守 Retry-After；鉴权失败、参数错误和额度不足不重试。脚本总时限为 16.5 秒，三类 Hooks 的外层 timeout 均为 18 秒，避免外层提前杀死进程；如已有本机配置不同，备份后调整，并保留超时暂停新调用的行为。读取凭据时只在内存核对地址和令牌，不要打印文件内容。请求 ${location.origin}/health 确认服务连通性；这只能验证服务可达，不代表令牌或实际调用已验收。完成后删除临时令牌文件。
+4. 检查 ~/.gemini/config/hooks.json 中 family-quota-guard 已启用，PreInvocation、PostInvocation、Stop 分别连接 check、commit、release；检查 agy-quota.mjs 存在（Windows 还应有同目录的 run.cmd 启动器）、凭据权限为 0600（Windows 忽略）、CLI useG1Credits 为 false。门禁单次主请求时限必须为 10 秒，所有主请求尝试共用 55 秒网络预算，后续尝试按剩余时间缩短；临时网络错误、连接重置、代理断流、HTTP 408/429/5xx 最多重试 6 次（总共最多 7 次尝试），使用指数退避与随机抖动，并遵守 Retry-After；鉴权失败、参数错误和额度不足不重试。脚本总时限为 58 秒，三类 Hooks 的外层 timeout 均为 60 秒，避免外层提前杀死进程或短暂网络波动中断长任务；如已有本机配置不同，备份后调整，并保留超时暂停新调用的行为。读取凭据时只在内存核对地址和令牌，不要打印文件内容。请求 ${location.origin}/health 确认服务连通性；这只能验证服务可达，不代表令牌或实际调用已验收。完成后删除临时令牌文件。
 5. 如果你能操作 Antigravity 桌面端 / IDE 设置，将 AI Credit Overages 设为 Never；无法操作时，明确告诉我这个设置需要在哪里完成。不要自动结束我正在运行的会话。
 
 最后用简短中文告诉我：实际安装了什么、哪些检查通过、哪些还未完成，以及是否需要我重启 Antigravity。重启后我会用自己的 Google 账号调用一次模型，再在 ${location.origin}/#activity 查看记录。不要把静态配置检查说成实际调用验证，不要为验证而改动家庭额度或制造虚假账单。`;

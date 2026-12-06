@@ -4,9 +4,9 @@
 
 ## 配额模型与一致性
 
-以百分比（`0`–`100%`）统一记账，不再使用虚拟积分。模型相对权重决定每次调用的**标准消耗当量** $u$：Gemini 3.8 Flash 默认 1 倍，Gemini 基础 3 倍（Gemini 4 Carbon ×0.75、Argon ×1.15，Hydrogen 与 Orchestrator 暂用基础权重）；Claude Sonnet 5.5 / GPT-OSS 120B 默认 3 倍（旧版 Haiku / Mini / Nano ×0.4），Claude Opus 5.5 默认 8 倍；同时区分思考档位（Low ×0.6 / Medium ×1.0 / High ×1.5，未注明时按 Medium）。这些是本系统的估算先验，不是官方公布的消耗倍率。
+以百分比（`0`–`100%`）统一记账，不再使用虚拟积分。模型相对权重决定每次调用的**标准消耗当量** $u$：Gemini 3.8 Flash 默认 1 倍，Gemini 基础 3 倍（Gemini 4 Carbon ×0.75、Argon ×1.15，Hydrogen、Neon 与 Orchestrator 暂用基础权重）；Claude Sonnet 5.5 / GPT-OSS 120B 默认 3 倍（旧版 Haiku / Mini / Nano ×0.4），Claude Opus 5.5 默认 8 倍；同时区分思考档位（Low ×0.6 / Medium ×1.0 / High ×1.5 / XHigh ×2.0，未注明时按 Medium）。这些是本系统的估算先验，不是官方公布的消耗倍率。
 
-当前模型分类：Carbon、Argon、Hydrogen、Flash 与独立名称 `Orchestrator` 归入 Gemini 池；Claude Opus / Sonnet 5.5 与 GPT-OSS 120B 归入第三方池。支持显示名（如 `Gemini 4 Hydrogen Medium`、`GPT-OSS 120B (Medium)`）与 CLI 名称（如 `gemini-4-hydrogen-medium`），保留旧版 Gemini Pro、Claude 和 Auto 的家族匹配。Hydrogen / Orchestrator 暂按 Gemini 基础权重估算，后续仍以母账号实际配额快照校准。未知模型返回 422，客户端会暂停新调用并向 stderr 提示，需要在 [`src/quota.ts`](../src/quota.ts) 更新分类。参考：[官方模型说明](https://antigravity.google/docs/models/)、[官方配额分组说明](https://antigravity.google/docs/cli/commands/usage/)。
+当前模型分类：Carbon、Argon、Hydrogen、Neon、Flash 与独立名称 `Orchestrator` 归入 Gemini 池；Claude Opus / Sonnet 5.5 与 GPT-OSS 120B 归入第三方池。支持显示名（如 `Gemini 4 Hydrogen Medium`、`Gemini 4 Neon (XHigh)`、`GPT-OSS 120B (Medium)`）与 CLI 名称（如 `gemini-4-hydrogen-medium`、`gemini-4-neon-xhigh`），保留旧版 Gemini Pro、Claude 和 Auto 的家族匹配。Hydrogen / Neon / Orchestrator 暂按 Gemini 基础权重估算，后续仍以母账号实际配额快照校准。未知模型返回 422，客户端会暂停新调用并向 stderr 提示，需要在 [`src/quota.ts`](../src/quota.ts) 更新分类。参考：[官方模型说明](https://antigravity.google/docs/models/)、[官方配额分组说明](https://antigravity.google/docs/cli/commands/usage/)。
 
 两个模型池默认各有 **5 小时 100%、每周 100%** 的家庭配额上限，默认安全缓冲留白 `buffer_percent = 0%`。管理员可按百分比（如 A 50%、B 25%、C 25%）为成员分配份额；比例滑条支持 0–100% 按扣除缓冲后的家庭上限速算，也可对每个池与时间窗口单独微调百分比。给成员设置上限不会提前预扣家庭池额度。
 
@@ -33,7 +33,7 @@
 
 `Stop` 仅在 `fullyIdle: true` 时释放同一会话尚未完成的预留，避免后台任务仍运行时提前释放。崩溃未触发 Stop 的预留自动过期。超时后才返回的调用仍会补记实际用量，可能导致预算短时超出；可在管理页将预留有效期调整至最长 1 小时。
 
-客户端每次主请求网络超时上限为 10 秒，以容纳冷启动时较慢的代理 / TLS 建连；所有主请求尝试共用 16 秒网络预算，后续尝试按剩余时间缩短。临时网络错误、HTTP 408 / 429 / 5xx 最多重试 2 次（总共最多 3 次尝试），重试使用同一调用标识和请求体，避免重复预留或扣分。退避等待为 200 / 400 毫秒，各加最多 99 毫秒随机抖动；遵守服务端 `Retry-After`，如果等待后剩余预算不足 1 秒则停止重试。鉴权失败、参数错误、额度不足和无效成功响应不重试。脚本硬截止为 16.5 秒，外层 Hook `timeout` 为 18 秒，避免外层提前杀死进程。安装提示词同时要求检查重试策略和这些时限。预检异常输出 `terminationBehavior: "terminate"` 暂停新调用；完成、释放异常仍输出 `{}`。完成记录在发送前写入本机待补记目录；后续 Hook 成功连接时最多尝试补记 10 条，每条补记只尝试一次、最多等待 10 秒，失败留待下次 Hook 补记，并受脚本 16.5 秒总时限约束。自动更新在补记之前尝试，下载同样最多等待 10 秒并受脚本总时限约束，避免慢网络下始终无法更新。只发送模型名、会话 ID、调用序号、可用的上下文与输入 / 缓存 / 输出 Token 计数以及明确失败标志，**不会发送提示词、工作目录、转录路径或内容**。改变成员令牌或服务地址后，旧目标的待补记记录不会归到新目标，需在改变凭据前尽量完成同步。
+客户端每次主请求网络超时上限为 10 秒，以容纳冷启动时较慢的代理 / TLS 建连；所有主请求尝试共用 55 秒网络预算，后续尝试按剩余时间缩短。临时网络错误、连接重置、代理断流、响应体截断、HTTP 408 / 429 / 5xx 最多重试 6 次（总共最多 7 次尝试），重试使用同一调用标识和请求体，避免重复预留或扣分。退避等待按 500 毫秒起指数倍增（500ms / 1s / 2s / 4s / 8s / 16s，上限 16 秒）并加随机抖动，抵御代理切节点或瞬时断网导致的自主长任务中断；遵守服务端 `Retry-After`，如果等待后剩余预算不足 1 秒则停止重试。鉴权失败、参数错误、额度不足和无效成功响应不重试。脚本硬截止为 58 秒，外层 Hook `timeout` 为 60 秒（旧版 18 秒配置在自动更新前会自动按外层时限收敛预算，并在自动更新时平滑升级至 60 秒），避免外层提前杀死进程。安装提示词同时要求检查重试策略和这些时限。预检异常输出 `terminationBehavior: "terminate"` 暂停新调用；完成、释放异常仍输出 `{}`。完成记录在发送前写入本机待补记目录；后续 Hook 成功连接时最多尝试补记 10 条，每条补记只尝试一次、最多等待 10 秒，失败留待下次 Hook 补记，并受脚本总时限约束。自动更新在补记之前尝试，下载同样最多等待 10 秒并受脚本总时限约束，避免慢网络下始终无法更新。只发送模型名、会话 ID、调用序号、可用的上下文与输入 / 缓存 / 输出 Token 计数以及明确失败标志，**不会发送提示词、工作目录、转录路径或内容**。改变成员令牌或服务地址后，旧目标的待补记记录不会归到新目标，需在改变凭据前尽量完成同步。
 
 响应的 `Server-Timing` 中，`app` 为 Worker 处理耗时（包括等待 D1），`/health` 额外提供 `sql` 数据库执行耗时，便于与客户端 DNS、TCP、TLS、首字节时间对照。可按自己的 D1 主库位置配置 Worker Placement，减少预检两轮数据库访问的跨洲往返；示例配置不固定地区。
 

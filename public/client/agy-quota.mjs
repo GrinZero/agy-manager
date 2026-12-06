@@ -2,7 +2,7 @@
 // Intentionally has no npm dependencies. Only a minimal invocation envelope leaves the machine.
 import {readFile, mkdir, writeFile, readdir, unlink, open, chmod, rename, realpath} from 'node:fs/promises';
 import {homedir} from 'node:os';
-import {join} from 'node:path';
+import {dirname, join} from 'node:path';
 import {fileURLToPath, urlToHttpOptions} from 'node:url';
 import {createHash} from 'node:crypto';
 import {execFile} from 'node:child_process';
@@ -12,17 +12,29 @@ import {connect as netConnect, isIP} from 'node:net';
 import {connect as tlsConnect} from 'node:tls';
 
 const REQUEST_TIMEOUT_MS = 10000;
-const REQUEST_BUDGET_MS = 16000;
+const REQUEST_BUDGET_MS = 55000;
+const HARD_DEADLINE_MS = 58000;
+const DEFAULT_RETRIES = 6;
+const HOOK_TIMEOUT_SECONDS = 60;
+const EVENT_BY_ACTION = {check: 'PreInvocation', commit: 'PostInvocation', release: 'Stop'};
+const TRANSIENT_CODES = /^(?:ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|EPIPE|ENETUNREACH|EHOSTUNREACH|EAI_AGAIN|ENOTFOUND|UND_ERR_|ERR_STREAM_PREMATURE_CLOSE)/;
 
-async function scanLatestPlannerStep(transcriptPath, minStepIndex = 0, stopAtUserInput = true) {
-  if (typeof transcriptPath !== 'string' || !transcriptPath) return null;
+const ABORT_REASONS = new Set([
+  'ERROR', 'USER_CANCELED', 'MAX_INVOCATIONS', 'MAX_FORCED_INVOCATIONS',
+  'MAX_TOKEN_BUDGET_EXCEEDED', 'TERMINAL_STEP_TYPE', 'TERMINAL_CUSTOM_HOOK'
+]);
+
+async function scanTranscript(transcriptPath, {minStepIndex = 0, maxStepIndex = Infinity, stopAtUserInput = true, stopAtCheckpoint = false} = {}) {
+  if (typeof transcriptPath !== 'string' || !transcriptPath) return {readable: false, reachedStart: false, step: null};
   let handle;
   try {
     handle = await open(transcriptPath, 'r');
     const {size} = await handle.stat();
-    if (!size) return null;
+    if (!size) return {readable: true, reachedStart: true, step: null};
+    const clamp = v => Number.isSafeInteger(v) && v >= 0 ? Math.min(v, 100_000_000) : 0;
     const chunkSize = 262144, minOffset = Math.max(0, size - 2 * 1024 * 1024);
     let pos = size, carry = Buffer.alloc(0);
+    let upperStep = Number.isSafeInteger(maxStepIndex) && maxStepIndex > 0 ? maxStepIndex : Infinity;
     while (pos > minOffset) {
       const readLen = Math.min(chunkSize, pos - minOffset);
       pos -= readLen;
@@ -39,40 +51,64 @@ async function scanLatestPlannerStep(transcriptPath, minStepIndex = 0, stopAtUse
         if (!line) continue;
         let step;
         try { step = JSON.parse(line); } catch { continue; }
-        if (Number.isSafeInteger(minStepIndex) && minStepIndex > 0 && Number.isSafeInteger(step?.step_index) && step.step_index < minStepIndex) return null;
-        if (step?.type === 'PLANNER_RESPONSE' && (Number.isSafeInteger(step.input_tokens) || Number.isSafeInteger(step.output_tokens))) {
-          const clamp = v => Number.isSafeInteger(v) && v >= 0 ? Math.min(v, 100_000_000) : 0;
+        if (Number.isSafeInteger(step?.step_index)) {
+          // Append-only transcripts retain discarded branches before a rewind; follow only decreasing step_index.
+          if (step.step_index >= upperStep) continue;
+          if (Number.isSafeInteger(minStepIndex) && minStepIndex > 0 && step.step_index < minStepIndex) {
+            return {readable: true, reachedStart: false, step: null};
+          }
+          upperStep = step.step_index;
+        }
+        if (stopAtCheckpoint && step?.type === 'CHECKPOINT') {
           return {
-            inputTokens: clamp(step.input_tokens),
-            cacheReadTokens: clamp(step.cache_read_tokens),
-            outputTokens: clamp(step.output_tokens),
-            toolCalls: Array.isArray(step.tool_calls) ? Math.min(step.tool_calls.length, 1000) : 0
+            readable: true,
+            reachedStart: false,
+            step: {inputTokens: 0, cacheReadTokens: 0, outputTokens: clamp(step.output_tokens), toolCalls: 0}
           };
         }
-        if (stopAtUserInput && step?.type === 'USER_INPUT') return null;
+        if (step?.type === 'PLANNER_RESPONSE' && (Number.isSafeInteger(step.input_tokens) || Number.isSafeInteger(step.output_tokens))) {
+          return {
+            readable: true,
+            reachedStart: false,
+            step: {
+              inputTokens: clamp(step.input_tokens),
+              cacheReadTokens: clamp(step.cache_read_tokens),
+              outputTokens: clamp(step.output_tokens),
+              toolCalls: Array.isArray(step.tool_calls) ? Math.min(step.tool_calls.length, 1000) : 0
+            }
+          };
+        }
+        if (stopAtUserInput && step?.type === 'USER_INPUT') return {readable: true, reachedStart: false, step: null};
+        if (upperStep <= 0) return {readable: true, reachedStart: true, step: null};
       }
     }
+    return {readable: true, reachedStart: minOffset === 0 || upperStep <= 0, step: null};
   } catch { /* Missing or unreadable local transcript falls back to base model weight. */ }
   finally { await handle?.close().catch(() => {}); }
-  return null;
+  return {readable: false, reachedStart: false, step: null};
 }
 
 export async function readTelemetry(transcriptPath, minStepIndex = 0) {
-  return (await scanLatestPlannerStep(transcriptPath, minStepIndex, true)) ?? {};
+  return (await scanTranscript(transcriptPath, {minStepIndex, stopAtUserInput: true})).step ?? {};
 }
 
-export async function readContextTelemetry(transcriptPath) {
-  const step = await scanLatestPlannerStep(transcriptPath, 0, false);
-  if (!step) return {};
+export async function readContextTelemetry(transcriptPath, initialNumSteps = 0, invocationNum = 0) {
+  const maxStepIndex = invocationNum === 0 && Number.isSafeInteger(initialNumSteps) && initialNumSteps > 0 ? initialNumSteps : Infinity;
+  const {readable, reachedStart, step} = await scanTranscript(transcriptPath, {maxStepIndex, stopAtUserInput: false, stopAtCheckpoint: true});
+  if (!readable) return {};
+  if (!step) return reachedStart ? {contextTokens: 0} : {};
   const contextTokens = Math.min(100_000_000, step.inputTokens + step.cacheReadTokens + step.outputTokens);
-  return contextTokens > 0 ? {contextTokens} : {};
+  return {contextTokens};
 }
 
 export function envelope(body, action, telemetry = {}) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) throw Error('Invalid payload');
   const conversationId = body.conversationId;
   if (typeof conversationId !== 'string' || !conversationId || conversationId.length > 200) throw Error('Missing conversationId');
-  if (action === 'release') return {conversationId, fullyIdle: body.fullyIdle === true};
+  if (action === 'release') {
+    const aborted = ABORT_REASONS.has(body.terminationReason) || typeof body.error === 'string' && body.error.length > 0;
+    return {conversationId, fullyIdle: body.fullyIdle === true || aborted};
+  }
   if (typeof body.modelName !== 'string' || !body.modelName || !Number.isSafeInteger(body.invocationNum) || body.invocationNum < 0) throw Error('Missing invocation fields');
   const stepOffset = Number.isSafeInteger(body.initialNumSteps) && body.initialNumSteps > 0 ? body.initialNumSteps * 10000 : 0;
   const invocationNum = stepOffset + body.invocationNum;
@@ -159,7 +195,10 @@ function nodeRequest(options, body, signal) {
           chunks.push(chunk);
         });
         res.on('end', () => finish(resolve, requestResult(res, chunks)));
-        res.on('error', error => finish(reject, error));
+        res.on('close', () => {
+          if (!res.complete) finish(reject, Object.assign(Error('Service response truncated'), {retryable: true}));
+        });
+        res.on('error', error => finish(reject, Object.assign(error, {retryable: true})));
       });
     } catch (error) {
       return finish(reject, error);
@@ -176,11 +215,14 @@ function connectTunnel(target, proxy, signal) {
     const raw = netConnect({host: proxyHost, port: Number(proxy.port) || 80});
     let settled = false, secure, header = Buffer.alloc(0);
     const onAbort = () => fail(signal.reason instanceof Error ? signal.reason : Object.assign(Error('Aborted'), {name: 'AbortError'}));
+    const onPrematureClose = () => fail(Object.assign(Error('Proxy connection closed before tunnel established'), {retryable: true}));
     const finish = (fn, value) => {
       if (settled) return;
       settled = true;
       signal?.removeEventListener('abort', onAbort);
       raw.removeListener('data', onData);
+      raw.removeListener('end', onPrematureClose);
+      raw.removeListener('close', onPrematureClose);
       fn(value);
     };
     const fail = error => {
@@ -218,6 +260,8 @@ function connectTunnel(target, proxy, signal) {
       raw.write(`CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n${authorization ? `Proxy-Authorization: ${authorization}\r\n` : ''}Proxy-Connection: Keep-Alive\r\n\r\n`);
     });
     raw.on('data', onData);
+    raw.once('end', onPrematureClose);
+    raw.once('close', onPrematureClose);
     raw.once('error', error => fail(Object.assign(error, {retryable: true})));
     signal?.addEventListener('abort', onAbort, {once: true});
     return null;
@@ -289,19 +333,33 @@ export async function requestFetch(config, url, init = {}) {
     }
   }
 }
-export async function send(config, action, payload, timeout = REQUEST_TIMEOUT_MS, retries = 2, meta = null) {
+export function isTransientError(error) {
+  if (!error || error.retryable === false) return false;
+  if (error.retryable === true || error instanceof TypeError) return true;
+  if (['TimeoutError', 'AbortError'].includes(error.name)) return true;
+  const code = error.code || error.cause?.code;
+  return typeof code === 'string' && TRANSIENT_CODES.test(code);
+}
+export function backoffDelay(attempt, retryAfter = 0, baseMs = Number(process.env.AGY_QUOTA_BASE_DELAY_MS) || 500) {
+  const exp = Math.min(16000, baseMs * 2 ** attempt);
+  const jitter = Math.floor(Math.random() * Math.min(250, Math.max(1, Math.floor(baseMs / 2))));
+  return Math.max(exp + jitter, retryAfter);
+}
+export async function send(config, action, payload, timeout = REQUEST_TIMEOUT_MS, retries = DEFAULT_RETRIES, meta = null, budgetMs = REQUEST_BUDGET_MS) {
   const url = `${validateUrl(config.url)}/${action}`, requestBody = JSON.stringify(payload);
-  const deadline = performance.now() + Math.min(REQUEST_BUDGET_MS, timeout * (retries + 1) + 1000);
+  const deadline = performance.now() + Math.min(budgetMs, timeout * (retries + 1) + 1000);
   // All actions are idempotent. Keep the exact invocation identity and body on retries.
   for (let attempt = 0; attempt <= retries; attempt++) {
     let retryAfter = 0;
     try {
+      const remaining = Math.floor(deadline - performance.now());
+      if (remaining <= 0) throw Object.assign(Error('Request budget exhausted'), {name: 'TimeoutError', retryable: true});
       const response = await requestFetch(config, url, {
         method: 'POST',
         headers: {'Content-Type': 'application/json', Authorization: `Bearer ${config.token}`},
         // Cold proxy/TLS connections can take more than five seconds. Later attempts
         // use only the remaining budget, so retries cannot extend the hook deadline.
-        body: requestBody, signal: AbortSignal.timeout(Math.max(1, Math.min(timeout, Math.floor(deadline - performance.now()))))
+        body: requestBody, signal: AbortSignal.timeout(Math.max(1, Math.min(timeout, remaining)))
       });
       if (!response.ok) {
         const retryable = [408, 429].includes(response.status) || response.status >= 500 && response.status <= 599;
@@ -312,17 +370,23 @@ export async function send(config, action, payload, timeout = REQUEST_TIMEOUT_MS
       }
       const clientHash = response.headers.get('x-agy-client-sha256')?.trim().toLowerCase();
       if (meta && typeof meta === 'object' && clientHash && /^[a-f0-9]{64}$/.test(clientHash)) meta.clientSha256 = clientHash;
-      const body = await response.json();
+      let rawBody;
+      try { rawBody = await response.text(); }
+      catch (readError) { throw Object.assign(readError instanceof Error ? readError : Error(String(readError)), {retryable: true}); }
+      let body;
+      try { body = JSON.parse(rawBody); }
+      catch { throw Object.assign(Error('Invalid service response'), {retryable: false}); }
       // Business denials and invalid responses are final, not transport retries.
-      if (!body || typeof body !== 'object' || Array.isArray(body)) throw Error('Invalid service response');
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        throw Object.assign(Error('Invalid service response'), {retryable: false});
+      }
       return {
         ...(Array.isArray(body.injectSteps) ? {injectSteps: body.injectSteps} : {}),
         ...(body.terminationBehavior === 'terminate' ? {terminationBehavior: 'terminate'} : {})
       };
     } catch (error) {
-      const transient = error.retryable === true || error instanceof TypeError || ['TimeoutError', 'AbortError'].includes(error.name);
-      if (!transient || attempt === retries) throw error;
-      const delay = Math.max(200 * 2 ** attempt + Math.floor(Math.random() * 100), retryAfter);
+      if (!isTransientError(error) || attempt === retries) throw error;
+      const delay = backoffDelay(attempt, retryAfter);
       // Respect Retry-After and leave enough time for a useful final attempt.
       if (performance.now() + delay + Math.min(timeout, 1000) > deadline) throw error;
       await new Promise(resolve => setTimeout(resolve, delay));
@@ -334,7 +398,35 @@ function checkSyntax(filePath) {
     execFile(process.execPath, ['--check', filePath], {timeout: 1500}, error => error ? reject(error) : resolve());
   });
 }
+async function upgradeHooksTimeout(root) {
+  const hooksPath = join(dirname(root), 'hooks.json');
+  let raw, hooks;
+  try { raw = await readFile(hooksPath, 'utf8'); hooks = JSON.parse(raw); } catch { return false; }
+  const guard = hooks?.['family-quota-guard'];
+  if (!guard || typeof guard !== 'object' || Array.isArray(guard)) return false;
+  let changed = false;
+  for (const event of ['PreInvocation', 'PostInvocation', 'Stop']) {
+    if (!Array.isArray(guard[event])) continue;
+    for (const item of guard[event]) {
+      if (item && typeof item === 'object' && Number.isFinite(item.timeout) && item.timeout < HOOK_TIMEOUT_SECONDS) {
+        item.timeout = HOOK_TIMEOUT_SECONDS;
+        changed = true;
+      }
+    }
+  }
+  if (!changed) return false;
+  const tempPath = `${hooksPath}.tmp-${process.pid}-${Date.now()}`;
+  try {
+    await writeFile(tempPath, JSON.stringify(hooks, null, 2) + '\n', {mode: 0o600});
+    await rename(tempPath, hooksPath);
+    return true;
+  } catch {
+    await unlink(tempPath).catch(() => {});
+    return false;
+  }
+}
 export async function selfUpdate(root, config, expectedSha256, timeout = REQUEST_TIMEOUT_MS) {
+  await upgradeHooksTimeout(root).catch(() => {});
   if (typeof expectedSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(expectedSha256)) return false;
   const targetPath = join(root, 'agy-quota.mjs');
   const current = await readFile(targetPath, 'utf8').catch(() => '');
@@ -388,22 +480,42 @@ let emitted = false;
 function unavailable() {
   return process.argv[2] === 'check' ? {injectSteps: [{errorMessage: {userMessage: '【额度检查失败】无法确认家庭与成员配额，本次调用已暂停。请检查网络或联系管理员。'}}], terminationBehavior: 'terminate'} : {};
 }
-export async function main() {
+async function resolveBudgets(root, action) {
+  const envBudget = Number(process.env.AGY_QUOTA_BUDGET_MS);
+  if (Number.isSafeInteger(envBudget) && envBudget >= 1000) {
+    return {budgetMs: envBudget, hardDeadlineMs: envBudget + 500};
+  }
+  try {
+    const hooks = JSON.parse(await readFile(join(dirname(root), 'hooks.json'), 'utf8'));
+    const items = hooks?.['family-quota-guard']?.[EVENT_BY_ACTION[action]];
+    const sec = Array.isArray(items) ? Number(items[0]?.timeout) : NaN;
+    if (Number.isFinite(sec) && sec > 0 && sec < HOOK_TIMEOUT_SECONDS) {
+      return {
+        budgetMs: Math.max(1500, Math.floor(sec * 1000 - 2000)),
+        hardDeadlineMs: Math.max(2000, Math.floor(sec * 1000 - 1500))
+      };
+    }
+  } catch { /* Default to full 55s/58s retry budget when no legacy outer timeout is present. */ }
+  return {budgetMs: REQUEST_BUDGET_MS, hardDeadlineMs: HARD_DEADLINE_MS};
+}
+export async function main(onBudget) {
   const action = process.argv[2];
   if (!['check', 'commit', 'release'].includes(action)) throw Error('Unknown hook action');
   const root = process.env.AGY_QUOTA_CONFIG_DIR || join(homedir(), '.gemini', 'config', 'agy-family-quota');
+  const {budgetMs, hardDeadlineMs} = await resolveBudgets(root, action);
+  onBudget?.(hardDeadlineMs);
   const config = JSON.parse(await readFile(join(root, 'credentials.json'), 'utf8'));
   const input = await readInput();
   const telemetry = action === 'commit'
     ? await readTelemetry(input?.transcriptPath, input?.initialNumSteps)
-    : action === 'check' ? await readContextTelemetry(input?.transcriptPath) : {};
+    : action === 'check' ? await readContextTelemetry(input?.transcriptPath, input?.initialNumSteps, input?.invocationNum) : {};
   const payload = envelope(input, action, telemetry);
   if (action === 'release' && !payload.fullyIdle) return {};
   // Persist completions before network access so a crashed/offline process can retry later.
   const pendingPath = action === 'commit' ? await spool(root, config, payload) : null;
   const meta = {};
   let response;
-  try { response = await send(config, action, payload, REQUEST_TIMEOUT_MS, 2, meta); }
+  try { response = await send(config, action, payload, REQUEST_TIMEOUT_MS, DEFAULT_RETRIES, meta, budgetMs); }
   catch (e) {
     if (pendingPath && e.retryable === false && ![401, 403].includes(e.status)) await unlink(pendingPath).catch(() => {});
     process.stderr.write(`[agy-quota] ${e.message}; 额度检查失败时暂停新调用\n`);
@@ -420,9 +532,15 @@ export async function main() {
 }
 const isMain = process.argv[1] && await realpath(process.argv[1]).catch(() => process.argv[1]) === await realpath(fileURLToPath(import.meta.url)).catch(() => fileURLToPath(import.meta.url));
 if (isMain) {
-  // Hard wall-clock deadline includes stdin, disk, network and retries.
-  const timer = setTimeout(() => { if (!emitted) process.stdout.write(JSON.stringify(unavailable()) + '\n'); process.exit(0); }, 16500);
-  try { const out = await main(); if (out !== null) { process.stdout.write(JSON.stringify(out) + '\n'); emitted = true; } }
+  const startedAt = performance.now();
+  const bail = () => { if (!emitted) process.stdout.write(JSON.stringify(unavailable()) + '\n'); process.exit(0); };
+  // Hard wall-clock deadline includes stdin, disk, network and exponential-backoff retries.
+  let timer = setTimeout(bail, HARD_DEADLINE_MS);
+  const applyHardDeadline = ms => {
+    clearTimeout(timer);
+    timer = setTimeout(bail, Math.max(1, Math.floor(ms - (performance.now() - startedAt))));
+  };
+  try { const out = await main(applyHardDeadline); if (out !== null) { process.stdout.write(JSON.stringify(out) + '\n'); emitted = true; } }
   catch (e) { process.stderr.write(`[agy-quota] ${e.message}\n`); if (!emitted) process.stdout.write(JSON.stringify(unavailable()) + '\n'); }
   // Undici can retain sockets after abort; explicitly exit so cleanup cannot exceed the hook budget.
   finally { clearTimeout(timer); process.exit(0); }

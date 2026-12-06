@@ -6,7 +6,7 @@ import {join,resolve} from 'node:path';
 import {spawn} from 'node:child_process';
 import {createServer} from 'node:http';
 import {createHash} from 'node:crypto';
-import {envelope,validateUrl,validateProxy,proxyFetch,requestFetch,readTelemetry,readContextTelemetry,send,selfUpdate} from '../public/client/agy-quota.mjs';
+import {envelope,validateUrl,validateProxy,proxyFetch,requestFetch,readTelemetry,readContextTelemetry,send,selfUpdate,backoffDelay,isTransientError} from '../public/client/agy-quota.mjs';
 import {hookPlan,normalizeProxy} from '../public/client/install.mjs';
 
 const token='agy_'+'a'.repeat(64), runtime=resolve('public/client/agy-quota.mjs'),installer=resolve('public/client/install.mjs');
@@ -226,8 +226,8 @@ test('exhausted server retries still fail closed and never print credentials',as
   let attempts=0;
   const s=await server((_req,res)=>{attempts++;res.statusCode=503;res.end('{}');});
   try {
-    const root=await config(s.url),r=await run(runtime,['check'],JSON.stringify(payload),{AGY_QUOTA_CONFIG_DIR:root});
-    assert.equal(attempts,3);assert.equal(r.code,0);
+    const root=await config(s.url),r=await run(runtime,['check'],JSON.stringify(payload),{AGY_QUOTA_CONFIG_DIR:root,AGY_QUOTA_BASE_DELAY_MS:'5'});
+    assert.equal(attempts,7);assert.equal(r.code,0);
     assert.equal(r.stdout.trim().split('\n').length,1);
     assert.equal(JSON.parse(r.stdout).terminationBehavior,'terminate');
     assert.match(r.stderr,/Service HTTP 503/);assert.ok(!(r.stdout+r.stderr).includes(token));
@@ -236,7 +236,7 @@ test('exhausted server retries still fail closed and never print credentials',as
 test('offline completions are durable and retried without forwarding private fields',async()=>{
   let available=false;const received=[];
   const s=await server(async(req,res)=>{let raw='';for await(const c of req)raw+=c;if(!available){res.statusCode=503;res.end('{}');return;}received.push({url:req.url,body:JSON.parse(raw)});res.end('{}');});
-  try{const root=await config(s.url);const first=await run(runtime,['commit'],JSON.stringify(payload),{AGY_QUOTA_CONFIG_DIR:root});assert.deepEqual(JSON.parse(first.stdout),{});const files=await readdir(join(root,'pending'));assert.equal(files.length,1);assert.ok(!(await readFile(join(root,'pending',files[0]),'utf8')).includes('private'));available=true;await run(runtime,['check'],JSON.stringify({...payload,invocationNum:1}),{AGY_QUOTA_CONFIG_DIR:root});assert.equal((await readdir(join(root,'pending'))).length,0);assert.ok(received.some(r=>r.url==='/commit'&&r.body.invocationNum===0));}finally{await s.close();}
+  try{const root=await config(s.url);const first=await run(runtime,['commit'],JSON.stringify(payload),{AGY_QUOTA_CONFIG_DIR:root,AGY_QUOTA_BASE_DELAY_MS:'5'});assert.deepEqual(JSON.parse(first.stdout),{});const files=await readdir(join(root,'pending'));assert.equal(files.length,1);assert.ok(!(await readFile(join(root,'pending',files[0]),'utf8')).includes('private'));available=true;await run(runtime,['check'],JSON.stringify({...payload,invocationNum:1}),{AGY_QUOTA_CONFIG_DIR:root});assert.equal((await readdir(join(root,'pending'))).length,0);assert.ok(received.some(r=>r.url==='/commit'&&r.body.invocationNum===0));}finally{await s.close();}
 });
 test('outbox replay tolerates a response slower than 700ms',async()=>{
   let online=false;
@@ -250,7 +250,7 @@ test('outbox replay tolerates a response slower than 700ms',async()=>{
   });
   try {
     const root=await config(s.url);
-    await run(runtime,['commit'],JSON.stringify(payload),{AGY_QUOTA_CONFIG_DIR:root});
+    await run(runtime,['commit'],JSON.stringify(payload),{AGY_QUOTA_CONFIG_DIR:root,AGY_QUOTA_BASE_DELAY_MS:'5'});
     assert.equal((await readdir(join(root,'pending'))).length,1);
     online=true;
     const r=await run(runtime,['check'],JSON.stringify({...payload,invocationNum:1}),{AGY_QUOTA_CONFIG_DIR:root});
@@ -272,10 +272,21 @@ test('a cold connection slower than five seconds is accepted without restarting 
   const s=await server((_req,res)=>{attempts++;const t=setTimeout(()=>res.end('{}'),6500);res.on('close',()=>clearTimeout(t));});
   try{const root=await config(s.url);const r=await run(runtime,['check'],JSON.stringify(payload),{AGY_QUOTA_CONFIG_DIR:root});assert.equal(r.code,0);assert.deepEqual(JSON.parse(r.stdout),{});assert.equal(attempts,1);}finally{await s.close();}
 });
-test('stalled requests share a sixteen-second budget and fail closed once',async()=>{
+test('stalled requests respect legacy outer hook timeout or configured budget and fail closed once',async()=>{
   let attempts=0;
   const s=await server((_req,res)=>{attempts++;const t=setTimeout(()=>res.end('{}'),20000);res.on('close',()=>clearTimeout(t));});
-  try{const root=await config(s.url),start=Date.now();const r=await run(runtime,['check'],JSON.stringify(payload),{AGY_QUOTA_CONFIG_DIR:root});const elapsed=Date.now()-start;assert.equal(attempts,2);assert.ok(elapsed>=15500&&elapsed<17500,`elapsed ${elapsed}ms`);assert.equal(r.stdout.trim().split('\n').length,1);assert.equal(JSON.parse(r.stdout).terminationBehavior,'terminate');assert.equal(r.code,0);}finally{await s.close();}
+  try{
+    const home=await mkdtemp(join(tmpdir(),'agy-legacy-budget-'));
+    const configDir=join(home,'config'),root=join(configDir,'agy-family-quota');
+    await mkdir(root,{recursive:true});
+    await writeFile(join(root,'credentials.json'),JSON.stringify({url:s.url,token}));
+    await writeFile(join(configDir,'hooks.json'),JSON.stringify({'family-quota-guard':{PreInvocation:[{type:'command',command:'x',timeout:18}]}}));
+    const start=Date.now();
+    const r=await run(runtime,['check'],JSON.stringify(payload),{AGY_QUOTA_CONFIG_DIR:root});
+    const elapsed=Date.now()-start;
+    assert.equal(attempts,2);assert.ok(elapsed>=15500&&elapsed<17500,`elapsed ${elapsed}ms`);
+    assert.equal(r.stdout.trim().split('\n').length,1);assert.equal(JSON.parse(r.stdout).terminationBehavior,'terminate');assert.equal(r.code,0);
+  }finally{await s.close();}
 });
 test('slow outbox replay preserves a terminate response and stays inside the hook deadline',async()=>{
   let online=false,replayed=0;
@@ -284,7 +295,7 @@ test('slow outbox replay preserves a terminate response and stays inside the hoo
     replayed++;
     const t=setTimeout(()=>res.end('{}'),650);res.on('close',()=>clearTimeout(t));
   });
-  try{const root=await config(s.url);for(let n=0;n<12;n++)await run(runtime,['commit'],JSON.stringify({...payload,invocationNum:n}),{AGY_QUOTA_CONFIG_DIR:root});
+  try{const root=await config(s.url);for(let n=0;n<12;n++)await run(runtime,['commit'],JSON.stringify({...payload,invocationNum:n}),{AGY_QUOTA_CONFIG_DIR:root,AGY_QUOTA_BASE_DELAY_MS:'5'});
     assert.equal((await readdir(join(root,'pending'))).length,12,'offline completions must be durable');
     online=true;replayed=0;
     const start=Date.now();const r=await run(runtime,['check'],JSON.stringify({...payload,invocationNum:9}),{AGY_QUOTA_CONFIG_DIR:root});
@@ -302,7 +313,7 @@ test('installer preserves other hooks/settings, protects credentials, and uninst
   assert.deepEqual(hooks.existing,{enabled:true});assert.equal(settings.theme,'dark');assert.equal(settings.useG1Credits,false);assert.equal(hooks['family-quota-guard'].Stop.length,1);
   if(process.platform==='win32')assert.equal(hooks['family-quota-guard'].PreInvocation[0].command,'agy-family-quota\\run.cmd check');
   else assert.ok(hooks['family-quota-guard'].PreInvocation[0].command.includes("'"));
-  for(const event of ['PreInvocation','PostInvocation','Stop'])assert.equal(hooks['family-quota-guard'][event][0].timeout,18);
+  for(const event of ['PreInvocation','PostInvocation','Stop'])assert.equal(hooks['family-quota-guard'][event][0].timeout,60);
   if(process.platform!=='win32')assert.equal((await stat(join(root,'agy-family-quota','credentials.json'))).mode&0o777,0o600);
   assert.ok((await readdir(root)).some(x=>x.startsWith('hooks.json.backup-')));
   const credentialsPath=join(root,'agy-family-quota','credentials.json');
@@ -370,8 +381,8 @@ test('outbox flush removes corrupted or permanent 4xx entries without blocking s
   try{
     const root=await config(s.url);
     available=false;
-    await run(runtime,['commit'],JSON.stringify({...payload,invocationNum:0}),{AGY_QUOTA_CONFIG_DIR:root});
-    await run(runtime,['commit'],JSON.stringify({...payload,invocationNum:2}),{AGY_QUOTA_CONFIG_DIR:root});
+    await run(runtime,['commit'],JSON.stringify({...payload,invocationNum:0}),{AGY_QUOTA_CONFIG_DIR:root,AGY_QUOTA_BASE_DELAY_MS:'5'});
+    await run(runtime,['commit'],JSON.stringify({...payload,invocationNum:2}),{AGY_QUOTA_CONFIG_DIR:root,AGY_QUOTA_BASE_DELAY_MS:'5'});
     await writeFile(join(root,'pending','0'.repeat(64)+'.json'),'{corrupted-json');
     available=true;
     const bad=await run(runtime,['commit'],JSON.stringify({...payload,invocationNum:0}),{AGY_QUOTA_CONFIG_DIR:root});
@@ -429,4 +440,98 @@ test('hook silently self-updates after emitting response when server advertises 
     assert.equal(await readFile(localScriptPath,'utf8'),updatedScript);
     assert.ok(!(await readdir(root)).some(name=>name.startsWith('.agy-quota.')));
   }finally{await s.close();}
+});
+test('context telemetry skips rewound append-only branches, respects CHECKPOINT compaction, and releases aborted Stop turns',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'agy-rewind-'));
+  const transcript=join(root,'transcript.jsonl');
+  // 1. Append-only transcript with a discarded 661k branch (steps 2..4) followed by a rewind to step 2:
+  await writeFile(transcript,[
+    JSON.stringify({step_index:0,type:'USER_INPUT',content:'turn 0'}),
+    JSON.stringify({step_index:1,type:'PLANNER_RESPONSE',input_tokens:2000,cache_read_tokens:18000,output_tokens:500}),
+    JSON.stringify({step_index:2,type:'USER_INPUT',content:'branch A'}),
+    JSON.stringify({step_index:3,type:'PLANNER_RESPONSE',input_tokens:5000,cache_read_tokens:650000,output_tokens:6000}),
+    JSON.stringify({step_index:4,type:'ERROR_MESSAGE',error:'cancelled'}),
+    JSON.stringify({step_index:2,type:'USER_INPUT',content:'rewound branch B'})
+  ].join('\n')+'\n');
+  assert.deepEqual(await readContextTelemetry(transcript,3,0),{contextTokens:20500});
+
+  // 2. Auto-compaction CHECKPOINT resets context baseline to compacted summary output_tokens instead of pre-compaction 661k:
+  await writeFile(transcript,[
+    JSON.stringify({step_index:0,type:'USER_INPUT',content:'turn 0'}),
+    JSON.stringify({step_index:1,type:'PLANNER_RESPONSE',input_tokens:5000,cache_read_tokens:650000,output_tokens:6000}),
+    JSON.stringify({step_index:2,type:'USER_INPUT',content:'continue'}),
+    JSON.stringify({step_index:3,type:'CHECKPOINT',input_tokens:478614,cache_read_tokens:0,output_tokens:8118})
+  ].join('\n')+'\n');
+  assert.deepEqual(await readContextTelemetry(transcript,4,0),{contextTokens:8118});
+
+  // 3. Rewinding all the way to step 0 explicitly reports 0 contextTokens so stale server DB context is not reused:
+  await writeFile(transcript,[
+    JSON.stringify({step_index:0,type:'USER_INPUT',content:'turn 0'}),
+    JSON.stringify({step_index:1,type:'PLANNER_RESPONSE',input_tokens:5000,cache_read_tokens:650000,output_tokens:6000}),
+    JSON.stringify({step_index:0,type:'USER_INPUT',content:'rewound to start'})
+  ].join('\n')+'\n');
+  assert.deepEqual(await readContextTelemetry(transcript,1,0),{contextTokens:0});
+
+  // 4. Stop hook releases foreground holds on ERROR / USER_CANCELED even when background tasks keep fullyIdle=false:
+  assert.deepEqual(envelope({conversationId:'c-1',fullyIdle:false,terminationReason:'NO_TOOL_CALL'},'release'),{conversationId:'c-1',fullyIdle:false});
+  assert.deepEqual(envelope({conversationId:'c-1',fullyIdle:false,terminationReason:'ERROR'},'release'),{conversationId:'c-1',fullyIdle:true});
+  assert.deepEqual(envelope({conversationId:'c-1',fullyIdle:false,terminationReason:'USER_CANCELED'},'release'),{conversationId:'c-1',fullyIdle:true});
+  assert.deepEqual(envelope({conversationId:'c-1',fullyIdle:false,error:'stream reading error'},'release'),{conversationId:'c-1',fullyIdle:true});
+});
+test('exponential backoff survives multi-step socket resets, truncated streams, proxy EOF, and upgrades legacy hook timeout',async()=>{
+  // 1. Exponential backoff progression (500ms -> 1s -> 2s -> 4s -> 8s -> 16s cap):
+  const expectedMins=[500,1000,2000,4000,8000,16000,16000];
+  for(const [attempt,min] of expectedMins.entries()){
+    const d=backoffDelay(attempt,0,500);
+    assert.ok(d>=min&&d<min+250,`attempt ${attempt}: got ${d}`);
+  }
+  assert.equal(isTransientError(Object.assign(Error('reset'),{code:'ECONNRESET'})),true);
+  assert.equal(isTransientError(Object.assign(Error('bad json'),{retryable:false})),false);
+
+  // 2. Proxy CONNECT premature EOF fails immediately as retryable instead of hanging 10s:
+  const closingProxy=await server(()=>{});
+  closingProxy.server.on('connect',(_req,socket)=>socket.end());
+  try{
+    const start=Date.now();
+    await assert.rejects(proxyFetch('https://example.invalid/check',{method:'POST',body:'{}',signal:AbortSignal.timeout(5000)},closingProxy.url),err=>err.retryable===true);
+    assert.ok(Date.now()-start<1000,'Premature proxy EOF must fail fast for retry');
+  }finally{await closingProxy.close();}
+
+  // 3. Multi-fault recovery across 6 consecutive transient faults (socket destroy, truncated 200 body, 502, 503, 408) without pausing harness:
+  let attempt=0;
+  const flaky=await server(async(req,res)=>{
+    for await(const _ of req){}
+    attempt++;
+    if(attempt===1){req.socket.destroy();return;}
+    if(attempt===2){res.writeHead(200,{'Content-Type':'application/json','Content-Length':'50'});res.write('{"inject');req.socket.destroy();return;}
+    if(attempt===3){res.statusCode=502;res.end('Bad Gateway');return;}
+    if(attempt===4){res.statusCode=503;res.end('{}');return;}
+    if(attempt===5){res.statusCode=408;res.end('{}');return;}
+    res.setHeader('Content-Type','application/json');
+    res.end('{}');
+  });
+  try{
+    const root=await config(flaky.url);
+    const r=await run(runtime,['check'],JSON.stringify(payload),{AGY_QUOTA_CONFIG_DIR:root,AGY_QUOTA_BASE_DELAY_MS:'10'});
+    assert.equal(r.code,0,r.stderr);
+    assert.deepEqual(JSON.parse(r.stdout),{},'Must recover and admit call instead of emitting terminate');
+    assert.equal(attempt,6);
+  }finally{await flaky.close();}
+
+  // 4. selfUpdate upgrades legacy hooks.json timeout (18 -> 60) even when script sha256 already matches:
+  const currentScript=await readFile(runtime,'utf8');
+  const currentSha=createHash('sha256').update(currentScript).digest('hex');
+  const home=await mkdtemp(join(tmpdir(),'agy-upgrade-timeout-'));
+  const configDir=join(home,'config'),guardDir=join(configDir,'agy-family-quota');
+  await mkdir(guardDir,{recursive:true});
+  await writeFile(join(guardDir,'agy-quota.mjs'),currentScript);
+  await writeFile(join(configDir,'hooks.json'),JSON.stringify({
+    other:{PreInvocation:[{type:'command',command:'echo ok',timeout:10}]},
+    'family-quota-guard':{enabled:true,PreInvocation:[{type:'command',command:'x check',timeout:18}],PostInvocation:[{type:'command',command:'x commit',timeout:18}],Stop:[{type:'command',command:'x release',timeout:18}]}
+  }));
+  await selfUpdate(guardDir,{url:'https://example.com',token},currentSha);
+  const updatedHooks=JSON.parse(await readFile(join(configDir,'hooks.json'),'utf8'));
+  assert.equal(updatedHooks.other.PreInvocation[0].timeout,10,'Other hooks must stay untouched');
+  for(const event of ['PreInvocation','PostInvocation','Stop'])
+    assert.equal(updatedHooks['family-quota-guard'][event][0].timeout,60);
 });
